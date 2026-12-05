@@ -13,11 +13,3 @@ conf=$1 arch=$2 base=$3 trust=${4:-}
 # The server is listed twice: pacman tries the next Server line when a
 # download fails, and GitHub's release downloads fail now and then for a
 # moment (HTTP 618), which otherwise failed the whole build.
-sed -i "/^\[core\]/i [orchard]\nSigLevel = Optional TrustAll\nServer = $base/repo-$arch\nServer = $base/repo-$arch\n" "$conf"
-if [[ $arch == aarch64 ]]; then
-  sed -i "/^\[core\]/i [omarchy]\nServer = https://pkgs.omarchy.org/stable/\$arch\n" "$conf"
-  if [[ $trust == --trust ]]; then
-    pacman-key --add "$(dirname "$0")/omarchy-pkgs.asc"
-    pacman-key --lsign-key 40DFB630FF42BCFFB047046CF0134EE680CAC571
-  fi
-fi
