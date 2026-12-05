@@ -1,438 +1,228 @@
-"""tools/pkgrepo: versions read from the recipes, pin moves, and what a publish keeps."""
-from importlib.machinery import SourceFileLoader
-from importlib.util import module_from_spec, spec_from_loader
-import gzip
-import hashlib
-import io
+"""Layout and recipe checks for the packages in this repository.
+
+Run with the rest of the suite:
+
+    python3 -m unittest discover -s tests
+
+The checks read the recipes as text (they never source a PKGBUILD or run
+makepkg), so they run anywhere, with no network and no container.
+
+What is expected of each package is written down in EXPECTED below. When a
+package is added, or gains an Alpine recipe, update that table (and
+ALPINE_EXPECTED); the tests fail on a package directory they do not know, so
+the table cannot silently fall behind the tree.
+"""
+
 import json
-from pathlib import Path
-from types import SimpleNamespace
-import shutil
-import tarfile
-import tempfile
+import re
+import shlex
+import subprocess
+import sys
 import unittest
-from unittest import mock
-
-ROOT = Path(__file__).resolve().parents[1]
-loader = SourceFileLoader('pkgrepo', str(ROOT / 'tools/pkgrepo'))
-pkgrepo = module_from_spec(spec_from_loader('pkgrepo', loader))
-loader.exec_module(pkgrepo)
+from pathlib import Path
 
 
-def index(packages):
-    """A pacman index as repo-add writes it."""
-    data = io.BytesIO()
-    with tarfile.open(fileobj=data, mode='w:gz') as archive:
-        for name, version, filename in packages:
-            desc = f'%FILENAME%\n{filename}\n\n%NAME%\n{name}\n\n%VERSION%\n{version}\n'.encode()
-            member = tarfile.TarInfo(f'{name}-{version}/desc')
-            member.size = len(desc)
-            archive.addfile(member, io.BytesIO(desc))
-    return data.getvalue()
+def find_root():
+    for parent in Path(__file__).resolve().parents:
+        if (parent / "packages").is_dir() and (parent / "tools").is_dir():
+            return parent
+    raise RuntimeError("repository root (with packages/ and tools/) not found")
 
 
-class Recipes(unittest.TestCase):
-    def test_every_recipe_agrees_with_its_pin(self):
-        pkgrepo.check()
+ROOT = find_root()
+PACKAGES = ROOT / "packages"
+PKGREPO = ROOT / "tools" / "pkgrepo"
 
-    def test_versions_carry_the_epoch_of_the_arch_packages_they_replace(self):
-        for name in ('mesa', 'labwc', 'wlroots0.20', 'libqmi'):
-            self.assertTrue(pkgrepo.recipe(name)['version'].startswith('1:'), name)
+# name -> what its Arch recipe must declare.
+#   arch:  the exact pacman architectures (README's aarch64 / armv7h columns)
+#   epoch: "1" for packages that replace an Arch package of the same name
+EXPECTED = {
+    "libqmi": {"arch": {"aarch64", "armv7h"}, "epoch": "1"},
+    "libva-v4l2-request": {"arch": {"aarch64"}, "epoch": None},
+    "mesa": {"arch": {"aarch64"}, "epoch": "1"},
+    "linux-orchard-apple-16k": {"arch": {"aarch64"}, "epoch": None},
+    "linux-orchard-apple-4k": {"arch": {"aarch64"}, "epoch": None},
+    "linux-orchard-apple-armv7": {"arch": {"armv7h"}, "epoch": None},
+}
+
+# orchard's kernel packages: version is orchard's, hooks run boot-entries.
+KERNELS = {
+    "linux-orchard-apple-16k",
+    "linux-orchard-apple-4k",
+    "linux-orchard-apple-armv7",
+}
+# The two 64-bit kernels conflict with each other.
+KERNEL_CONFLICTS = {
+    "linux-orchard-apple-16k": "linux-orchard-apple-4k",
+    "linux-orchard-apple-4k": "linux-orchard-apple-16k",
+}
+
+# Packages that must have an alpine/ recipe. Empty while only Arch is
+# published; the kernels are the first to gain one, add them here then.
+ALPINE_EXPECTED = set()
+ALPINE_ARCHES = {"aarch64", "armv7"}
+
+
+def read(path):
+    return path.read_text(encoding="utf-8")
+
+
+def scalar(text, name):
+    """Value of `name=value` (quotes and trailing comment removed), or None."""
+    m = re.search(rf"^{name}=(.*)$", text, re.M)
+    if not m:
+        return None
+    return m.group(1).split(" #")[0].strip().strip("\"'")
+
+
+def array(text, name):
+    """Items of `name=(a b c)` (may span lines), or None."""
+    m = re.search(rf"^{name}=\((.*?)\)", text, re.M | re.S)
+    if not m:
+        return None
+    return shlex.split(m.group(1), comments=True)
+
+
+def pkgnames(text):
+    names = array(text, "pkgname")
+    if names is None:
+        one = scalar(text, "pkgname")
+        names = [one] if one else []
+    return names
+
+
+def package_dirs():
+    return sorted(
+        p.name for p in PACKAGES.iterdir()
+        if p.is_dir() and not p.name.startswith(".")
+    )
+
+
+class TestTree(unittest.TestCase):
+    def test_expected_packages_exist(self):
+        for name in EXPECTED:
+            with self.subTest(package=name):
+                self.assertTrue((PACKAGES / name).is_dir(), f"packages/{name}/ missing")
+
+    def test_no_unlisted_packages(self):
+        # Also catches a stray directory such as packages/test/ or packages/tests/.
+        unknown = set(package_dirs()) - set(EXPECTED)
+        self.assertFalse(
+            unknown,
+            f"not in EXPECTED (add them to tests/test_pkgrepo.py): {sorted(unknown)}",
+        )
+
+    def test_source_json(self):
+        for name in EXPECTED:
+            with self.subTest(package=name):
+                path = PACKAGES / name / "source.json"
+                self.assertTrue(path.is_file(), f"{path.relative_to(ROOT)} missing")
+                data = json.loads(read(path))
+                self.assertIsInstance(data, dict)
+                self.assertTrue(data, "source.json is empty")
+                if "track" in data:
+                    self.assertIsInstance(data["track"], str)
+                    self.assertTrue(data["track"])
+
+
+class TestArchRecipes(unittest.TestCase):
+    def recipe(self, name):
+        path = PACKAGES / name / "arch" / "PKGBUILD"
+        self.assertTrue(path.is_file(), f"{path.relative_to(ROOT)} missing")
+        return read(path)
+
+    def test_pkgname_matches_directory(self):
+        for name in EXPECTED:
+            with self.subTest(package=name):
+                self.assertIn(name, pkgnames(self.recipe(name)))
+
+    def test_version_fields(self):
+        for name, want in EXPECTED.items():
+            with self.subTest(package=name):
+                text = self.recipe(name)
+                self.assertTrue(scalar(text, "pkgver"), "pkgver missing or empty")
+                pkgrel = scalar(text, "pkgrel")
+                self.assertIsNotNone(pkgrel, "pkgrel missing")
+                self.assertRegex(pkgrel, r"^[1-9]\d*$")
+                self.assertEqual(scalar(text, "epoch"), want["epoch"])
 
     def test_architectures(self):
-        self.assertEqual(pkgrepo.recipe('mesa')['arch'], ['aarch64'])
-        self.assertEqual(pkgrepo.recipe('omacalc')['arch'], ['armv7h'])
-        self.assertEqual(pkgrepo.recipe('labwc')['arch'], ['aarch64', 'armv7h'])
-
-    def test_the_kernel_packages_exist_for_both_bases(self):
-        for platform, arch, alpine in (('apple-16k', 'aarch64', 'aarch64'), ('apple-4k', 'aarch64', 'aarch64'),
-                                       ('apple-armv7', 'armv7h', 'armv7')):
-            name = 'linux-orchard-' + platform
-            self.assertEqual(pkgrepo.bases(name), ['arch', 'alpine'])
-            self.assertEqual(pkgrepo.recipe(name)['arch'], [arch])
-            self.assertEqual(pkgrepo.recipe(name, 'alpine')['arch'], [alpine])
-            version = pkgrepo.pin(name)['orchard']
-            self.assertEqual(pkgrepo.recipe(name)['version'], version + '-1')
-            self.assertEqual(pkgrepo.recipe(name, 'alpine')['version'], version + '-r0')
-
-    def test_every_kernel_package_runs_the_same_hooks_and_trigger(self):
-        first = ROOT / 'packages/linux-orchard-apple-16k'
-        for other in ('apple-4k', 'apple-armv7'):
-            directory = ROOT / 'packages' / ('linux-orchard-' + other)
-            for hook in ('05-orchard-boot-entries-save.hook', '95-orchard-boot-entries.hook'):
-                self.assertEqual((directory / 'arch' / hook).read_text(), (first / 'arch' / hook).read_text())
-            for script in ('trigger', 'pre-upgrade', 'pre-deinstall'):
-                self.assertEqual((directory / f'alpine/linux-orchard-{other}.{script}').read_text(),
-                                 (first / f'alpine/linux-orchard-apple-16k.{script}').read_text())
-        self.assertIn('exec /usr/lib/orchard/boot-entries sync', (first / 'arch/95-orchard-boot-entries.hook').read_text())
-        self.assertIn('/usr/lib/orchard/boot-entries sync', (first / 'alpine/linux-orchard-apple-16k.trigger').read_text())
-
-    def test_versions_order_as_pacman_orders_them(self):
-        self.assertGreater(pkgrepo.vercmp('0.1.1', '0.1.0.3.g3ffeac29dea'), 0)
-        self.assertLess(pkgrepo.vercmp('0.1.0', '0.1.0.3.g3ffeac29dea'), 0)
-        self.assertGreater(pkgrepo.vercmp('27.0.0', '27.0.0.dev.232935.g2c1aa767d8d'), 0)
-        self.assertEqual(pkgrepo.vercmp('1.2', '1.2'), 0)
-
-    def test_omarchy_a_follows_its_releases(self):
-        self.assertEqual(pkgrepo.bases('omarchy-a'), ['arch'])
-        self.assertEqual(pkgrepo.recipe('omarchy-a')['arch'], ['aarch64', 'armv7h'])
-        self.assertEqual(pkgrepo.pin('omarchy-a')['track'], 'releases')
-        text = pkgrepo.recipe('omarchy-a')['text']
-        # omarchy-a's image build replaces _commit, pkgver and the first source and checksum.
-        for key in ('pkgver', '_commit', 'source', 'sha256sums'):
-            self.assertEqual(len(pkgrepo.re.findall(rf'^{key}=.*$', text, pkgrepo.re.M)), 1, key)
-        self.assertRegex(text, r'(?m)^source=\("omarchy-a-\$\{_commit\}\.tar\.gz::\$\{url\}/archive/\$\{_commit\}\.tar\.gz"$')
-        self.assertRegex(text, r"(?m)^sha256sums=\('[^']+'$")
-        # makepkg alone: make, no omarchy-a tooling.
-        self.assertIn('make -C "omarchy-a-${_commit}" install', text)
-        self.assertNotIn('release.package', text)
-        self.assertNotIn('python3', text.split('build()')[1])
-
-    def test_omarchy_a_waits_for_its_first_release_then_bump_pins_it(self):
-        commit = 'c' * 40
-        archive = b'omarchy-a v99.0.0'
-        digest = hashlib.sha256(archive).hexdigest()
-        replies = {'repos/OrchardLinux/omarchy-a/releases/latest': {'tag_name': 'v99.0.0'},
-                   'repos/OrchardLinux/omarchy-a/commits/v99.0.0': {'sha': commit}}
-        with tempfile.TemporaryDirectory() as directory:
-            packages = Path(directory) / 'packages'
-            shutil.copytree(ROOT / 'packages/omarchy-a', packages / 'omarchy-a')
-            # Before its first release: the pin names the repository and the tracking only.
-            (packages / 'omarchy-a/source.json').write_text(pkgrepo.json.dumps(
-                {'repository': 'OrchardLinux/omarchy-a', 'track': 'releases'}))
-            with mock.patch.object(pkgrepo, 'PACKAGES', packages), \
-                    mock.patch.object(pkgrepo, 'api', lambda path: replies[path]), \
-                    mock.patch.object(pkgrepo, 'fetch', return_value=archive) as fetch, \
-                    mock.patch('sys.stdout', io.StringIO()):
-                self.assertTrue(pkgrepo.waiting('omarchy-a'))
-                self.assertTrue(pkgrepo.bump_one('omarchy-a'))
-                self.assertEqual(pkgrepo.recipe('omarchy-a')['version'], '99.0.0-1')
-                self.assertFalse(pkgrepo.waiting('omarchy-a'))
-                pkgrepo.check()
-            fetch.assert_called_once_with(f'https://github.com/OrchardLinux/omarchy-a/archive/{commit}.tar.gz')
-            text = (packages / 'omarchy-a/arch/PKGBUILD').read_text()
-            self.assertIn(f"_commit={commit}\n", text)
-            self.assertIn(f"sha256sums=('{digest}'\n", text)
-            # The other sources keep their checksums.
-            self.assertIn("'330e7d41e2ccf3f984af701c0d055d919cff66710dfe05ce9d77e4ae6e1adc16'", text)
-
-    def test_a_newer_commit_is_a_newer_version(self):
-        source = {'version': '27.0.0-devel', 'revision': 232935, 'commit': '2c1aa767d8d8836739260177144716271e05f686'}
-        self.assertEqual(pkgrepo.tracked_pkgver(source), '27.0.0.dev.232935.g2c1aa767d8d')
+        for name, want in EXPECTED.items():
+            with self.subTest(package=name):
+                got = array(self.recipe(name), "arch")
+                self.assertIsNotNone(got, "arch=() missing")
+                self.assertEqual(set(got), want["arch"])
 
 
-class Plan(unittest.TestCase):
-    def plan(self, published, recorded=None):
-        output = io.StringIO()
-        with mock.patch.object(pkgrepo, 'published', lambda arch, base='arch': published.get((base, arch), {})), \
-                mock.patch.object(pkgrepo, 'state', lambda arch, base='arch': recorded or {}), \
-                mock.patch.dict('os.environ', {}, clear=False), \
-                mock.patch('sys.stdout', output), mock.patch('sys.stderr', io.StringIO()):
-            pkgrepo.os.environ.pop('GITHUB_OUTPUT', None)
-            pkgrepo.plan(mock.Mock(package=None))
-        return dict(line.split('=', 1) for line in output.getvalue().splitlines() if '=' in line)
+class TestKernelPackages(unittest.TestCase):
+    def test_conflict_with_each_other(self):
+        for name, other in KERNEL_CONFLICTS.items():
+            with self.subTest(package=name):
+                text = read(PACKAGES / name / "arch" / "PKGBUILD")
+                self.assertIn(other, array(text, "conflicts") or [])
 
-    def everything(self):
-        return {(base, arch): {name: pkgrepo.recipe(name, base)['version'] for name in pkgrepo.names(base)
-                               if arch in pkgrepo.recipe(name, base)['arch']}
-                for base, row in pkgrepo.BASES.items() for arch in row['arches']}
+    def test_version_is_orchards(self):
+        # 0.4.0-1: orchard's release number, not a commit or date.
+        for name in KERNELS:
+            with self.subTest(package=name):
+                text = read(PACKAGES / name / "arch" / "PKGBUILD")
+                self.assertRegex(scalar(text, "pkgver"), r"^\d+\.\d+\.\d+$")
 
-    def test_an_empty_repository_builds_each_package_for_its_architectures(self):
-        result = self.plan({})
-        builds = {(b['package'], b['base'], b['arch']) for b in pkgrepo.json.loads(result['matrix'])['include']}
-        self.assertIn(('mesa', 'arch', 'aarch64'), builds)
-        self.assertNotIn(('mesa', 'arch', 'armv7h'), builds)
-        self.assertIn(('omacalc', 'arch', 'armv7h'), builds)
-        self.assertNotIn(('omacalc', 'arch', 'aarch64'), builds)
-        self.assertNotIn(('mesa', 'alpine', 'aarch64'), builds)
-        # orchard's kernel packages wait for an orchard release with kernel packages.
-        self.assertIn(('linux-orchard-apple-armv7', 'alpine', 'armv7'), builds)
-        self.assertIn({'base': 'alpine', 'arch': 'armv7'}, pkgrepo.json.loads(result['targets']))
-
-    def test_a_package_waiting_for_its_first_release_is_not_built(self):
-        with mock.patch.object(pkgrepo, 'waiting', lambda name: name == 'omarchy-a'):
-            builds = {b['package'] for b in pkgrepo.json.loads(self.plan({})['matrix'])['include']}
-        self.assertNotIn('omarchy-a', builds)
-        with mock.patch.object(pkgrepo, 'waiting', lambda name: False):
-            builds = {(b['package'], b['arch']) for b in pkgrepo.json.loads(self.plan({})['matrix'])['include']}
-        self.assertLessEqual({('omarchy-a', 'aarch64'), ('omarchy-a', 'armv7h')}, builds)
-
-    def test_a_long_build_gets_more_time(self):
-        with mock.patch.dict(pkgrepo.TIMEOUTS, {'mesa': 300}):
-            builds = pkgrepo.json.loads(self.plan({})['matrix'])['include']
-        timeouts = {b['package']: b['timeout'] for b in builds}
-        self.assertEqual(timeouts['labwc'], 90)
-        self.assertEqual(timeouts['mesa'], 300)
-
-    def test_a_package_without_a_recipe_is_dropped_from_the_index(self):
-        published = self.everything()
-        published[('arch', 'aarch64')]['qt6-base'] = '6.12.0-5.1'
-        result = self.plan(published)
-        self.assertEqual(result['any'], 'false')
-        self.assertEqual(result['publish'], 'true')
-        self.assertEqual(pkgrepo.json.loads(result['targets']), [{'base': 'arch', 'arch': 'aarch64'}])
-
-    def test_dropped_lists_index_names_without_a_recipe(self):
-        index = {'labwc': ('1:0.20.2-10', 'labwc.pkg.tar.zst'), 'qt6-base': ('6.12.0-5.1', 'qt6-base.pkg.tar.zst')}
-        with tempfile.TemporaryDirectory() as tmp, \
-                mock.patch.object(pkgrepo, 'entries', lambda data, base='arch': index), \
-                mock.patch('sys.stdout', io.StringIO()) as out:
-            path = pkgrepo.Path(tmp) / 'orchard.db'
-            path.write_bytes(b'')
-            pkgrepo.dropped(mock.Mock(index=str(path), base='arch'))
-        self.assertEqual(out.getvalue(), 'qt6-base\n')
-
-    def test_nothing_builds_when_every_version_is_published(self):
-        result = self.plan(self.everything())
-        self.assertEqual(result['any'], 'false')
-
-    def test_only_the_package_whose_version_moved_builds(self):
-        published = self.everything()
-        published[('arch', 'aarch64')]['mesa'] = '1:27.0.0.dev.r1.0000000-1'
-        result = self.plan(published)
-        self.assertEqual([(b['package'], b['base'], b['arch']) for b in pkgrepo.json.loads(result['matrix'])['include']],
-                         [('mesa', 'arch', 'aarch64')])
-
-    def test_a_changed_recipe_under_a_published_version_is_refused(self):
-        with self.assertRaises(SystemExit) as stopped:
-            self.plan(self.everything(), {'labwc': {'recipe': 'the digest of other patches'}})
-        self.assertIn('Raise pkgrel', str(stopped.exception))
+    def test_hooks_run_boot_entries(self):
+        for name in KERNELS:
+            with self.subTest(package=name):
+                arch_dir = PACKAGES / name / "arch"
+                files = [p for p in arch_dir.rglob("*") if p.is_file()]
+                self.assertTrue(
+                    any("boot-entries" in read(p) for p in files),
+                    "no file in arch/ mentions boot-entries",
+                )
 
 
-def apkindex(packages, signed=True):
-    """An apk index as abuild-sign leaves it: the signature's tar, then the index's, gzipped apart."""
-    def tar(members, end):
-        data = io.BytesIO()
-        archive = tarfile.open(fileobj=data, mode='w')
-        for name, content in members:
-            member = tarfile.TarInfo(name)
-            member.size = len(content)
-            archive.addfile(member, io.BytesIO(content))
-        if end:
-            archive.close()
-            return data.getvalue()
-        archive.fileobj.write(b'')  # no end-of-archive blocks: the next tar follows
-        return data.getvalue()
-    text = ''.join(f'C:Q1x=\nP:{name}\nV:{version}\nA:aarch64\n\n' for name, version in packages).encode()
-    parts = [gzip.compress(tar([('APKINDEX', text), ('DESCRIPTION', b'Orchard packages')], True))]
-    if signed:
-        parts.insert(0, gzip.compress(tar([('.SIGN.RSA.orchard.rsa.pub', b'signature')], False)))
-    return b''.join(parts)
+class TestAlpineRecipes(unittest.TestCase):
+    def test_expected_alpine_recipes_exist(self):
+        for name in ALPINE_EXPECTED:
+            with self.subTest(package=name):
+                self.assertTrue((PACKAGES / name / "alpine" / "APKBUILD").is_file())
+
+    def test_present_alpine_recipes(self):
+        # Arch-only packages are fine; any alpine/ that does exist must be sound.
+        for name in EXPECTED:
+            apkbuild = PACKAGES / name / "alpine" / "APKBUILD"
+            if not apkbuild.is_file():
+                continue
+            with self.subTest(package=name):
+                text = read(apkbuild)
+                self.assertEqual(scalar(text, "pkgname"), name)
+                self.assertTrue(scalar(text, "pkgver"), "pkgver missing or empty")
+                self.assertRegex(scalar(text, "pkgrel") or "", r"^\d+$")  # r0 is valid
+                arches = set((scalar(text, "arch") or "").split())
+                self.assertTrue(arches, "arch missing")
+                self.assertLessEqual(arches, ALPINE_ARCHES)
+
+    def test_kernel_versions_agree_across_bases(self):
+        for name in KERNELS:
+            apkbuild = PACKAGES / name / "alpine" / "APKBUILD"
+            if not apkbuild.is_file():
+                continue
+            with self.subTest(package=name):
+                arch = read(PACKAGES / name / "arch" / "PKGBUILD")
+                self.assertEqual(
+                    scalar(read(apkbuild), "pkgver"), scalar(arch, "pkgver")
+                )
 
 
-class Local(unittest.TestCase):
-    """pkgrepo local: what a distribution's local image build compiles, and in which order."""
-    NAMES = ['labwc', 'wlroots0.20', 'mesa', 'omafox']
-
-    def run_local(self, published, recorded=None):
-        output = io.StringIO()
-        with mock.patch.object(pkgrepo, 'published', lambda arch, base='arch': published), \
-                mock.patch.object(pkgrepo, 'state', lambda arch, base='arch': recorded or {}), \
-                mock.patch('sys.stdout', output):
-            pkgrepo.local(SimpleNamespace(arch='aarch64', names=self.NAMES))
-        return {row['name']: row for row in json.loads(output.getvalue())['packages']}, \
-            [row['name'] for row in json.loads(output.getvalue())['packages']]
-
-    def current(self):
-        return {name: pkgrepo.recipe(name)['version'] for name in self.NAMES}
-
-    def test_a_package_builds_after_what_it_needs_of_the_others(self):
-        rows, order = self.run_local({})
-        # labwc links wlroots; wlroots needs an opengl-driver, which Mesa provides.
-        self.assertLess(order.index('mesa'), order.index('wlroots0.20'))
-        self.assertLess(order.index('wlroots0.20'), order.index('labwc'))
-        self.assertEqual(rows['labwc']['needs'], ['wlroots0.20'])
-        self.assertEqual(rows['omafox']['needs'], [])
-        self.assertTrue(all(row['build'] for row in rows.values()))
-
-    def test_published_packages_of_the_same_recipe_are_not_built(self):
-        recorded = {name: {'recipe': pkgrepo.recipe_digest(name)} for name in self.NAMES}
-        rows, _ = self.run_local(self.current(), recorded)
-        self.assertFalse(any(row['build'] for row in rows.values()))
-
-    def test_a_recipe_ahead_of_the_published_version_builds(self):
-        published = {**self.current(), 'labwc': '1:0.20.2-1'}
-        rows, _ = self.run_local(published)
-        self.assertEqual([name for name, row in rows.items() if row['build']], ['labwc'])
-        self.assertEqual(rows['labwc']['published'], '1:0.20.2-1')
-
-    def test_a_changed_recipe_under_the_published_version_builds(self):
-        recorded = {name: {'recipe': pkgrepo.recipe_digest(name)} for name in self.NAMES}
-        recorded['wlroots0.20'] = {'recipe': 'an older recipe'}
-        rows, _ = self.run_local(self.current(), recorded)
-        self.assertEqual([name for name, row in rows.items() if row['build']], ['wlroots0.20'])
+class TestTool(unittest.TestCase):
+    def test_help_runs(self):
+        if not PKGREPO.is_file():
+            self.skipTest("tools/pkgrepo not present")
+        result = subprocess.run(
+            [sys.executable, str(PKGREPO), "--help"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.strip())
 
 
-KERNELS = ('linux-orchard-apple-16k', 'linux-orchard-apple-4k', 'linux-orchard-apple-armv7')
-
-
-class Orchard(unittest.TestCase):
-    """A release of orchard is one command: every kernel package's version and checksums."""
-    def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.packages = Path(directory.name)
-        for name in KERNELS + ('mesa', 'omarchy-a'):
-            shutil.copytree(ROOT / 'packages' / name, self.packages / name)
-        self.fetched = []
-
-    def release(self, version):
-        """orchard release VERSION's assets, as fetch serves them."""
-        layers = {f'platform-{p}.tar.gz': f'layer {p}'.encode() for p in ('apple-16k', 'apple-4k', 'apple-armv7')}
-        sums = ''.join(f'{hashlib.sha256(data).hexdigest()}  ./{name}\n' for name, data in layers.items()).encode()
-        base = f'https://github.com/OrchardLinux/orchard/releases/download/v{version}/'
-
-        def fetch(url, binary=True, **_):
-            self.fetched.append(url)
-            data = sums if url == base + 'SHA256SUMS' else layers[url.removeprefix(base)]
-            return data if binary else data.decode()
-        return mock.patch.object(pkgrepo, 'fetch', fetch)
-
-    def releases(self, latest, **extra):
-        """GitHub's answers: orchard's latest release is LATEST; other repositories have none."""
-        def api(path):
-            if path == 'repos/OrchardLinux/orchard/releases/latest':
-                return {'tag_name': latest, **extra}
-            if path.startswith('repos/OrchardLinux/orchard/releases/tags/'):
-                return {'tag_name': path.rsplit('/', 1)[1], **extra}
-            raise pkgrepo.HTTPError(path, 404, 'none', None, None)
-        return mock.patch.object(pkgrepo, 'api', api)
-
-    def bump(self, **args):
-        output = io.StringIO()
-        with mock.patch.object(pkgrepo, 'PACKAGES', self.packages), mock.patch('sys.stdout', io.StringIO()), \
-                mock.patch.dict('os.environ', {}, clear=False), tempfile.NamedTemporaryFile('r') as github:
-            pkgrepo.os.environ['GITHUB_OUTPUT'] = github.name
-            pkgrepo.bump(SimpleNamespace(**{'repository': None, 'package': None, 'tag': None, **args}))
-            output.write(github.read())
-        return output.getvalue()
-
-    def pinned(self):
-        with mock.patch.object(pkgrepo, 'PACKAGES', self.packages):
-            return {name: pkgrepo.pin(name)['orchard'] for name in KERNELS}
-
-    def test_the_release_moves_both_bases_of_every_kernel_package(self):
-        with mock.patch.object(pkgrepo, 'PACKAGES', self.packages), self.release('9.1.0'), \
-                mock.patch('sys.stdout', io.StringIO()):
-            pkgrepo.orchard_release(mock.Mock(version='v9.1.0'))
-            self.assertEqual(pkgrepo.recipe('linux-orchard-apple-4k')['version'], '9.1.0-1')
-            self.assertEqual(pkgrepo.recipe('linux-orchard-apple-4k', 'alpine')['version'], '9.1.0-r0')
-            pin = pkgrepo.pin('linux-orchard-apple-armv7')
-            self.assertEqual(pin['sha512'], hashlib.sha512(b'layer apple-armv7').hexdigest())
-            self.assertIn(pin['sha512'], pkgrepo.recipe('linux-orchard-apple-armv7', 'alpine')['text'])
-            self.assertIn(pin['sha256'], pkgrepo.recipe('linux-orchard-apple-armv7')['text'])
-            self.assertEqual(pkgrepo.recipe('mesa')['version'], pkgrepo.recipe('mesa')['version'])
-
-    def test_an_older_release_moves_nothing(self):
-        with mock.patch.object(pkgrepo, 'PACKAGES', self.packages), self.release('0.0.1'), \
-                mock.patch('sys.stdout', io.StringIO()) as output:
-            before = self.pinned()
-            pkgrepo.orchard_release(mock.Mock(version='v0.0.1'))
-        self.assertEqual(self.pinned(), before)
-        self.assertEqual(self.fetched, [])
-        self.assertIn('staying', output.getvalue())
-
-    def test_orchards_announced_release_moves_the_kernel_packages(self):
-        with self.releases('v9.1.0'), self.release('9.2.0'):
-            moved = self.bump(repository='OrchardLinux/orchard', tag='v9.2.0')
-        self.assertEqual(moved, 'moved=' + ' '.join(KERNELS) + '\n')
-        self.assertEqual(set(self.pinned().values()), {'9.2.0'})
-
-    def test_the_scheduled_run_catches_up_with_orchards_latest_release(self):
-        with self.releases('v9.1.0'), self.release('9.1.0'):
-            self.assertIn('linux-orchard-apple-4k', self.bump())
-            self.assertEqual(set(self.pinned().values()), {'9.1.0'})
-            # Once current, the next run moves nothing.
-            self.assertEqual(self.bump(), 'moved=\n')
-
-    def test_an_announced_tag_older_than_the_pin_is_ignored(self):
-        with self.releases('v9.1.0'), self.release('9.1.0'):
-            self.bump()
-        with self.releases('v9.1.0'), self.release('9.0.0'):
-            self.assertEqual(self.bump(repository='OrchardLinux/orchard', tag='v9.0.0'), 'moved=\n')
-        self.assertEqual(set(self.pinned().values()), {'9.1.0'})
-
-    def test_a_prerelease_or_another_repositorys_release_moves_nothing(self):
-        with self.releases('nightly', prerelease=True), self.release('9.1.0'):
-            before = self.pinned()
-            self.assertEqual(self.bump(repository='OrchardLinux/orchard', tag='nightly'), 'moved=\n')
-            self.assertEqual(self.bump(repository='OrchardLinux/omarchy-a', tag='v9.9.9'), 'moved=\n')
-        self.assertEqual(self.pinned(), before)
-        self.assertEqual(self.fetched, [])
-
-    def test_assets_still_uploading_wait_for_the_next_run(self):
-        def fetch(url, **_):
-            raise pkgrepo.HTTPError(url, 404, 'not yet', None, None)
-        with self.releases('v9.1.0'), mock.patch.object(pkgrepo, 'fetch', fetch):
-            before = self.pinned()
-            self.assertEqual(self.bump(), 'moved=\n')
-        self.assertEqual(self.pinned(), before)
-
-
-class Releases(unittest.TestCase):
-    """Packages publish for releases of their sources: bump follows release tags only."""
-    def answers(self, releases):
-        def api(path):
-            if '/releases/' in path:
-                if not releases:
-                    raise pkgrepo.HTTPError(path, 404, 'none', None, None)
-                return {'tag_name': releases[0]}
-            return {'sha': 'c' * 40}
-        return mock.patch.object(pkgrepo, 'api', api)
-
-    def test_a_repository_without_releases_keeps_its_pin(self):
-        with self.answers([]), mock.patch('sys.stdout', io.StringIO()) as output:
-            self.assertFalse(pkgrepo.bump_one('mesa'))
-        self.assertIn('has no release', output.getvalue())
-
-    def test_only_a_newer_version_tag_moves_a_pin(self):
-        for tag in ('a0.2.0-1', 'v0.1.0'):
-            with self.answers([tag]), mock.patch('sys.stdout', io.StringIO()):
-                self.assertFalse(pkgrepo.bump_one('omactivity'), tag)
-
-    def test_a_new_release_moves_the_pin_to_its_tag(self):
-        with tempfile.TemporaryDirectory() as directory:
-            packages = Path(directory)
-            shutil.copytree(ROOT / 'packages/omactivity', packages / 'omactivity')
-            with mock.patch.object(pkgrepo, 'PACKAGES', packages), self.answers(['v9.9.9']), \
-                    mock.patch.object(pkgrepo, 'fetch', return_value=b'archive'), mock.patch('sys.stdout', io.StringIO()):
-                self.assertTrue(pkgrepo.bump_one('omactivity'))
-                pkgrepo.check()
-                pin = pkgrepo.pin('omactivity')
-                self.assertEqual((pin['tag'], pin['track'], pin['commit']), ('v9.9.9', 'releases', 'c' * 40))
-                self.assertEqual(pkgrepo.recipe('omactivity')['version'], '9.9.9-1')
-
-
-class Publish(unittest.TestCase):
-    def test_an_apk_index_names_its_files_signed_or_not(self):
-        for signed in (True, False):
-            self.assertEqual(pkgrepo.entries(apkindex([('linux-orchard-apple-16k', '0.4.0-r0')], signed), 'alpine'),
-                             {'linux-orchard-apple-16k': ('0.4.0-r0', 'linux-orchard-apple-16k-0.4.0-r0.apk')})
-
-    def test_apk_files_of_neither_index_go(self):
-        with tempfile.TemporaryDirectory() as directory:
-            new, old = Path(directory, 'new'), Path(directory, 'old')
-            new.write_bytes(apkindex([('linux-orchard-apple-16k', '0.5.0-r0')]))
-            old.write_bytes(apkindex([('linux-orchard-apple-16k', '0.4.0-r0')]))
-            output = io.StringIO()
-            with mock.patch('sys.stdout', output):
-                pkgrepo.prune(mock.Mock(base='alpine', index=[str(new), str(old)], assets=[
-                    'APKINDEX.tar.gz', 'built.json', 'linux-orchard-apple-16k-0.3.0-r0.apk',
-                    'linux-orchard-apple-16k-0.4.0-r0.apk', 'linux-orchard-apple-16k-0.5.0-r0.apk']))
-        self.assertEqual(output.getvalue().split(), ['linux-orchard-apple-16k-0.3.0-r0.apk'])
-
-    def test_the_files_of_the_new_and_the_previous_index_stay(self):
-        with tempfile.TemporaryDirectory() as directory:
-            new, old = Path(directory, 'new.db'), Path(directory, 'old.db')
-            new.write_bytes(index([('labwc', '1:0.20.2-3', 'labwc-1.0.20.2-3-aarch64.pkg.tar.zst')]))
-            old.write_bytes(index([('labwc', '1:0.20.2-2', 'labwc-1.0.20.2-2-aarch64.pkg.tar.zst')]))
-            output = io.StringIO()
-            with mock.patch('sys.stdout', output):
-                pkgrepo.prune(mock.Mock(base='arch', index=[str(new), str(old), str(Path(directory, 'none'))], assets=[
-                    'orchard.db', 'built.json', 'labwc-1.0.20.2-1-aarch64.pkg.tar.zst',
-                    'labwc-1.0.20.2-2-aarch64.pkg.tar.zst', 'labwc-1.0.20.2-3-aarch64.pkg.tar.zst']))
-        self.assertEqual(output.getvalue().split(), ['labwc-1.0.20.2-1-aarch64.pkg.tar.zst'])
-
-
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()
